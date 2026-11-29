@@ -18,11 +18,14 @@ The project is unofficial and is not affiliated with or supported by Ubiquiti. T
 [`.github/workflows/publish-image.yml`](.github/workflows/publish-image.yml) then:
 
 1. Downloads the installer directly from `fw-download.ubnt.com`.
-2. Reads the installer version.
-3. Extracts its embedded `image.tar` without running the installer.
-4. Verifies that the loaded image is `linux/amd64`.
-5. Adds the small amount of runtime configuration normally supplied by the Podman installer.
-6. Publishes both versioned and `latest` tags to this repository's GHCR package.
+2. Downloads the SHA-256 that Ubiquiti publishes beside it (the installer URL with `.sha256sum` appended) and stops if the installer does not match.
+3. Reads the installer version.
+4. Extracts its embedded `image.tar`, plus the 6.0 migration updater, without running the installer.
+5. Verifies that the loaded image is `linux/amd64`.
+6. Adds the small amount of runtime configuration normally supplied by the Podman installer.
+7. Publishes both versioned and `latest` tags to this repository's GHCR package.
+
+Every push to `installer-url.txt` also moves `latest`. Pin a versioned tag in Compose if you do not want early-access or release-candidate builds to reach your deployment automatically.
 
 The workflow can also be run manually from the Actions page. Its optional URL input overrides `installer-url.txt` for that run.
 
@@ -53,6 +56,22 @@ docker compose logs -f unifi-os-server
 Open `https://HOST:11443` to complete setup. The certificate is self-signed until one is configured in UniFi OS, so a browser warning on first access is expected.
 
 The image runs systemd internally, so the cgroup mount, host cgroup namespace, capabilities, and tmpfs mounts in `docker-compose.yml` are intentional. The first boot can take several minutes. This Compose file currently targets `linux/amd64`.
+
+### Upgrading from 5.x to 6.0
+
+UniFi OS Server 6.0 moves to Debian 13 and relocates the Network application's data from `/var/lib/unifi` to `/data/unifi/data`. On the first 6.x start, the container entrypoint copies an existing 5.x Network database to the new location and leaves the original in `./data/var-lib-unifi`. Ubiquiti's own one-time migration then runs. Logs report both steps:
+
+```text
+Copying UniFi Network data from /var/lib/unifi to /data/unifi/data
+UniFi Network data copied; /var/lib/unifi can be removed once the upgrade is verified
+```
+
+Before upgrading:
+
+1. Stop the stack and back up the complete `./data` directory. The migration changes ownership of the PostgreSQL data, so a 5.x image cannot reuse it afterwards. Roll back by restoring the backup.
+2. Make sure there is free space for a second copy of `./data/var-lib-unifi`.
+
+After confirming that your sites and devices are present, you can delete everything in `./data/var-lib-unifi` except `env-overrides` (if present) to reclaim the space. Keep the `/var/lib/unifi` mount: 6.0 still reads `env-overrides` from it. The `/var/lib/mongodb` mount is unused from 6.0 on.
 
 ### Migration from the legacy Network Application
 

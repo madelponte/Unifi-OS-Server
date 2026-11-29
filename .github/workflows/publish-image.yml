@@ -55,13 +55,36 @@ jobs:
 
           echo "url=$url" >> "$GITHUB_OUTPUT"
 
-      - name: Download official installer
+      - name: Download and verify official installer
+        id: download
         env:
           INSTALLER_URL: ${{ steps.installer.outputs.url }}
         run: |
+          set -euo pipefail
+
+          # Ubiquiti publishes the installer's SHA-256 next to it. The file
+          # holds just the hex digest, without a filename or trailing newline.
+          curl --fail --location --retry 3 --retry-all-errors \
+            --output unifi-os-server-installer.sha256sum \
+            "$INSTALLER_URL.sha256sum"
+          expected="$(awk 'NR == 1 { print tolower($1) }' unifi-os-server-installer.sha256sum)"
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Published checksum file does not contain a SHA-256 digest" >&2
+            exit 1
+          fi
+
           curl --fail --location --retry 3 --retry-all-errors \
             --output unifi-os-server-installer \
             "$INSTALLER_URL"
+
+          # Verify before the installer is executed or unpacked.
+          if ! printf '%s  %s\n' "$expected" unifi-os-server-installer | sha256sum --check --strict; then
+            echo "Installer SHA-256 does not match the published checksum" >&2
+            exit 1
+          fi
+          rm unifi-os-server-installer.sha256sum
+
+          echo "sha256=$expected" >> "$GITHUB_OUTPUT"
           chmod 0755 unifi-os-server-installer
 
       - name: Read version and extract embedded image
@@ -88,7 +111,20 @@ jobs:
                   raise SystemExit("embedded image.tar is unexpectedly small")
               with archive.open(member) as source, open("image.tar", "wb") as target:
                   shutil.copyfileobj(source, target, length=1024 * 1024)
+
+              # 6.0's entrypoint migrates pre-6 data only after the official
+              # installer stages this updater; the wrapper stages it instead.
+              names = set(archive.namelist())
+              if "trixie.uof.updater" in names:
+                  with archive.open("trixie.uof.updater") as source, \
+                          open("installer-files/uof-updater", "wb") as target:
+                      shutil.copyfileobj(source, target)
+              else:
+                  print("::warning::Installer has no trixie.uof.updater")
           PY
+          if [[ -f installer-files/uof-updater ]]; then
+            chmod 0755 installer-files/uof-updater
+          fi
 
           rm unifi-os-server-installer
 
@@ -132,6 +168,11 @@ jobs:
           test "$(docker image inspect "$IMAGE:$VERSION" --format '{{.Architecture}}')" = amd64
           docker run --rm --entrypoint bash "$IMAGE:$VERSION" \
             -c 'test -x /root/uos-entrypoint.sh && bash -n /usr/local/sbin/docker-entrypoint.sh'
+          # 6.x images must carry the updater their pre-6 data migration needs.
+          if [[ "$VERSION" == 6.* ]]; then
+            docker run --rm --entrypoint test "$IMAGE:$VERSION" \
+              -x /usr/local/lib/unifi-os-server/uof-updater
+          fi
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -143,7 +184,12 @@ jobs:
       - name: Push image
         env:
           VERSION: ${{ steps.image.outputs.version }}
+          INSTALLER_SHA256: ${{ steps.download.outputs.sha256 }}
         run: |
           docker push "$IMAGE:$VERSION"
           docker push "$IMAGE:latest"
-          echo "Published $IMAGE:$VERSION and $IMAGE:latest" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "Published $IMAGE:$VERSION and $IMAGE:latest"
+            echo
+            echo "Installer SHA-256: \`$INSTALLER_SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"

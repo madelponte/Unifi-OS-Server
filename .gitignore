@@ -8,3 +8,7 @@
 /*-linux-arm64-*-arm64
 /unifi-os-server-installer
 /image.tar
+
+# Helper files extracted from the installer for the image build.
+/installer-files/*
+!/installer-files/.gitkeep

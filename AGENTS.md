@@ -35,6 +35,7 @@ The installer is both an ELF executable and a ZIP archive with an executable pre
 - `image.tar`
 - `mounts.json`
 - `portmap.json`
+- `trixie.uof.updater` (6.0 and later), plus `trixie.dpkg.status` and `trixie.debian.keyring`
 - UniFi helper/service binaries
 
 Use Python's standard `zipfile` module for extraction. It handles the executable prefix cleanly. The `unzip` command can extract the archive but emits an `extra bytes at beginning` warning and may return a non-zero status, which is problematic with `set -e` or `pipefail`.
@@ -42,11 +43,12 @@ Use Python's standard `zipfile` module for extraction. It handles the executable
 The workflow intentionally:
 
 1. Accepts only HTTPS x86-64 URLs under `fw-download.ubnt.com/data/unifi-os-server/`.
-2. Executes the downloaded installer only with `--version`.
-3. Extracts `image.tar` without running the installer.
-4. Loads the tar with Docker and verifies that its architecture is `amd64`.
-5. Builds the compatibility layer.
-6. Pushes both the release version and `latest` tags.
+2. Downloads `<installer-url>.sha256sum` and verifies the installer against it before executing or unpacking anything. The file contains only the 64-character hex digest, with no filename or trailing newline, so it cannot be passed to `sha256sum --check` directly.
+3. Executes the downloaded installer only with `--version`.
+4. Extracts `image.tar`, and `trixie.uof.updater` into `installer-files/uof-updater`, without running the installer.
+5. Loads the tar with Docker and verifies that its architecture is `amd64`.
+6. Builds the compatibility layer.
+7. Pushes both the release version and `latest` tags.
 
 Keep the version tag tied to the value returned by the installer rather than manually parsing the filename.
 
@@ -65,9 +67,14 @@ The `Dockerfile` supplies these expected values:
 The wrapper entrypoint:
 
 - Generates a persistent version-5-style `UOS_UUID` on first boot.
-- Applies `UOS_SYSTEM_IP` to `/var/lib/unifi/system.properties`.
+- Locates the Network data directory from the image's `/usr/lib/unifi/data` symlink: `/var/lib/unifi` through 5.x, `/data/unifi/data` from 6.0.
+- On the first 6.x start over 5.x data, copies `/var/lib/unifi` to `/data/unifi/data` and keeps the original. Without this, Network starts with an empty database, and neither Ubiquiti's entrypoint nor its Network package migrates it.
+- Stages the bundled `uof-updater` at `/persistent/migrate60/uof-updater` for pre-6 data. Ubiquiti's 6.0 entrypoint requires it, and its official installer normally provides it. Without it, Ubiquiti's trixie migration never completes and is retried on every boot.
+- Applies `UOS_SYSTEM_IP` to `system.properties` in that Network data directory.
 - Initializes ownership for bind-mounted UniFi, MongoDB, RabbitMQ, and log directories.
 - Delegates startup to Ubiquiti's `/root/uos-entrypoint.sh`.
+
+In 6.0, `/var/lib/unifi` holds only `env-overrides` (external MongoDB URL and JVM memory overrides read by `unifi.service` and UniFi Core), and `/var/lib/mongodb` is unused; Ubiquiti's migration empties it. Network's MongoDB runs as `unifi-mongodb`; the plain `mongodb` unit is masked. The `postgres` UID changed from 10100 to 100 in 6.0; Ubiquiti's migration re-owns the PostgreSQL data, so migrated data cannot be reused by a 5.x image.
 
 Do not remove the log-directory initialization without testing fresh bind mounts. A fresh bind mount hides directories shipped in the image; without recreating `/var/log/nginx` and `/var/log/mongodb`, those services fail at boot.
 
@@ -128,7 +135,7 @@ docker compose -f docker-compose.yml config --quiet
 git diff --check
 ```
 
-If an extracted base image is loaded locally, validate the wrapper build:
+If an extracted base image is loaded locally, validate the wrapper build. For 6.x, first extract `trixie.uof.updater` to `installer-files/uof-updater` with mode 0755, as the workflow does; the directory is ignored apart from its `.gitkeep`.
 
 ```bash
 docker build \
@@ -144,11 +151,12 @@ A successful runtime test should confirm:
 
 - The container remains running.
 - `systemctl --failed` reports no failed units.
-- `unifi-core`, `unifi`, `mongodb`, `postgresql`, `rabbitmq-server`, and `nginx` are active.
+- `unifi-core`, `unifi`, `unifi-mongodb` (`mongodb` before 6.0), `postgresql`, `rabbitmq-server`, and `nginx` are active.
 - `https://127.0.0.1/` returns HTTP 200 from inside the container.
 - `http://127.0.0.1/api/ping` returns HTTP 204.
 - `/data/uos_uuid` is non-empty.
-- `system_ip` is present when `UOS_SYSTEM_IP` is configured.
+- `system_ip` is present in `/data/unifi/data/system.properties` (`/var/lib/unifi` before 6.0) when `UOS_SYSTEM_IP` is configured.
+- For releases that change data layout, an upgrade test starting from data created by the previous published image keeps existing MongoDB and PostgreSQL data, and `/persistent/.migrated60` is written. Take that snapshot with the container stopped, and copy it as root (for example, from a container), because many files are unreadable to the host user.
 - The container stops cleanly with exit code 0.
 
 First boot can take 1–3 minutes and uses roughly 1.5 GiB of memory in the currently tested release. Always remove temporary containers, volumes/directories, and multi-gigabyte test images after testing.
@@ -157,7 +165,8 @@ First boot can take 1–3 minutes and uses roughly 1.5 GiB of memory in the curr
 
 - Keep `docker-compose.yml` generic and portable.
 - Keep deployment-specific changes in ignored `compose.yml` or another local override.
-- Never commit installer executables, `image.tar`, `.env`, or runtime `data/`.
+- Never commit installer executables, `image.tar`, extracted `installer-files/` contents, `.env`, or runtime `data/`.
+- Keep the installer SHA-256 check ahead of any step that executes or unpacks the installer.
 - Preserve versioned tags in addition to `latest` so deployments can pin releases.
 - Continue using the built-in `GITHUB_TOKEN` with `packages: write`; do not introduce a personal access token unless necessary.
 - Keep workflow inputs out of interpolated shell source; pass values through environment variables and quote them.

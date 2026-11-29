@@ -22,6 +22,9 @@ ENV container="docker" \
 STOPSIGNAL SIGRTMIN+3
 
 COPY docker-entrypoint.sh /usr/local/sbin/docker-entrypoint.sh
+# Helper files the official installer stages outside the embedded image, such
+# as the 6.0 trixie migration updater. The workflow extracts them here.
+COPY installer-files/ /usr/local/lib/unifi-os-server/
 RUN chmod 0755 /usr/local/sbin/docker-entrypoint.sh
 
 ENTRYPOINT ["/usr/local/sbin/docker-entrypoint.sh"]
