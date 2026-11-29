@@ -12,6 +12,17 @@ on:
         description: Optional x86-64 installer URL (defaults to installer-url.txt)
         required: false
         type: string
+  # Called by check-for-release.yml when a new release is detected.
+  workflow_call:
+    inputs:
+      installer_url:
+        description: Optional x86-64 installer URL (defaults to installer-url.txt)
+        required: false
+        type: string
+    outputs:
+      version:
+        description: Version reported by the installer and used as the image tag
+        value: ${{ jobs.publish.outputs.version }}
 
 permissions:
   contents: read
@@ -25,6 +36,8 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      version: ${{ steps.image.outputs.version }}
 
     steps:
       - name: Check out repository

@@ -11,6 +11,12 @@ The project is unofficial and is not affiliated with or supported by Ubiquiti. T
 
 ## Publishing a new version
 
+New GA releases are picked up automatically. [`.github/workflows/check-for-release.yml`](.github/workflows/check-for-release.yml) runs once a day. It reads Ubiquiti's community release feed and finds the newest UniFi OS Server **Linux x86-64** GA installer. If that installer is newer than [`installer-url.txt`](installer-url.txt), the check runs the publish workflow below. When the publish succeeds, it commits the new URL to `installer-url.txt` and opens an issue assigned to the repository owner. The issue lists the new version and links to the release notes, and GitHub sends a notification for it. A failed publish leaves the file unchanged, so the next check tries again.
+
+The check never moves to an older version. After a manual move to a release candidate, it waits for a GA release newer than that RC. To follow RCs automatically, set `RELEASE_STAGES` at the top of `check-for-release.yml` to `GA RC`. The check can also be run on demand from the Actions page. GitHub disables scheduled workflows in public repositories after 60 days without repository activity. If that happens, re-enable the workflow on the Actions page.
+
+To publish a specific installer manually:
+
 1. Copy the current **Linux x86-64** installer URL from Ubiquiti.
 2. Replace the single URL in [`installer-url.txt`](installer-url.txt).
 3. Commit and push the change to `main`.
@@ -25,7 +31,7 @@ The project is unofficial and is not affiliated with or supported by Ubiquiti. T
 6. Adds the small amount of runtime configuration normally supplied by the Podman installer.
 7. Publishes both versioned and `latest` tags to this repository's GHCR package.
 
-Every push to `installer-url.txt` also moves `latest`. Pin a versioned tag in Compose if you do not want early-access or release-candidate builds to reach your deployment automatically.
+Every publish moves `latest`, including manual publishes of release candidates. Pin a versioned tag in Compose if you do not want early-access or release-candidate builds to reach your deployment automatically.
 
 The workflow can also be run manually from the Actions page. Its optional URL input overrides `installer-url.txt` for that run.
 

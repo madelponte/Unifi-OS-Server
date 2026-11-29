@@ -1,0 +1,220 @@
+name: Check for UniFi OS Server releases
+
+on:
+  schedule:
+    # Once a day at 14:23 UTC, off the hour to avoid the top-of-hour rush.
+    - cron: '23 14 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-unifi-os-server-release
+  cancel-in-progress: false
+
+env:
+  # Release stages to follow, separated by spaces: GA (general availability)
+  # and RC (release candidate). The check never downgrades, so after a manual
+  # move to an RC it waits for a GA release newer than that RC.
+  RELEASE_STAGES: GA
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      update: ${{ steps.check.outputs.update }}
+      url: ${{ steps.check.outputs.url }}
+      version: ${{ steps.check.outputs.version }}
+      stage: ${{ steps.check.outputs.stage }}
+      previous: ${{ steps.check.outputs.previous }}
+      notes: ${{ steps.check.outputs.notes }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Find the newest x86-64 installer
+        id: check
+        run: |
+          set -euo pipefail
+
+          # Ubiquiti's community release feed lists GA and RC releases with
+          # their download links; fw-update.ui.com lists only GA releases. Its
+          # search is fuzzy, newest first, and capped at 100 results, so also
+          # query by tag, which reaches much further back. Either alone still
+          # works if Ubiquiti retags the posts.
+          fields='items { id slug title version stage links { url } }'
+          query="{ tagged: releases(limit: 100, tags: [\"unifi-network\"], searchTerm: \"UniFi OS Server\") { $fields } searched: releases(limit: 100, searchTerm: \"UniFi OS Server\") { $fields } }"
+          payload="$(jq -cn --arg query "$query" '{query: $query}')"
+          response="$(curl --fail --silent --show-error --location \
+            --retry 3 --retry-all-errors --max-time 60 \
+            --header 'Content-Type: application/json' \
+            --data "$payload" \
+            https://community.svc.ui.com/)"
+
+          if ! jq -e '[.data.tagged.items, .data.searched.items] | map(type == "array") | any' <<< "$response" > /dev/null; then
+            echo "::error::Unexpected response from the UniFi release API"
+            jq -c '.errors // .' <<< "$response" >&2 || true
+            exit 1
+          fi
+
+          # Matches the official installer URL format exactly, so nothing else
+          # from the API response reaches a later step.
+          url_pattern='^https://fw-download\.ubnt\.com/data/unifi-os-server/[A-Za-z0-9._-]*linux-x64-[A-Za-z0-9._-]*-x64$'
+          candidates="$(jq -r --arg stages "$RELEASE_STAGES" --arg pattern "$url_pattern" '
+            ($stages | split(" ") | map(select(. != ""))) as $allowed
+            | [.data.tagged.items, .data.searched.items] | map(arrays) | add | unique[]
+            | select(.title == "UniFi OS Server")
+            | select(.stage as $stage | any($allowed[]; . == $stage))
+            | select((.version // "") | test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+            | .version as $version
+            | .stage as $stage
+            | (if ((.slug // "") | test("^[A-Za-z0-9-]+$")) and ((.id // "") | test("^[0-9a-f-]+$"))
+               then "https://community.ui.com/releases/\(.slug)/\(.id)"
+               else "-" end) as $notes
+            | (.links // [])[].url
+            | select(type == "string" and test($pattern))
+            | "\($version) \($stage) \(.) \($notes)"
+          ' <<< "$response")"
+
+          if [[ -z "$candidates" ]]; then
+            echo "::error::No UniFi OS Server x86-64 installer found in stages: $RELEASE_STAGES. The release API may have changed."
+            exit 1
+          fi
+
+          read -r latest_version latest_stage latest_url notes_url \
+            < <(sort -V -k1,1 <<< "$candidates" | tail -n 1)
+
+          current_url="$(grep -Ev '^[[:space:]]*(#|$)' installer-url.txt | head -n 1 || true)"
+          # Used only to avoid downgrades. Published tags still come from the
+          # installer's --version output.
+          current_version="$(sed -nE 's#.*-linux-x64-([0-9]+\.[0-9]+\.[0-9]+)-.*#\1#p' <<< "$current_url")"
+
+          update=false
+          if [[ "$latest_url" == "$current_url" ]]; then
+            echo "Already on the newest installer: $latest_version"
+          elif [[ -n "$current_version" ]] &&
+               [[ "$(printf '%s\n%s\n' "$current_version" "$latest_version" | sort -V | tail -n 1)" == "$current_version" ]]; then
+            echo "Newest listed installer $latest_version is not newer than $current_version; leaving installer-url.txt unchanged"
+          else
+            echo "New installer: ${current_version:-unknown} -> $latest_version ($latest_stage)"
+            update=true
+          fi
+
+          {
+            echo "update=$update"
+            echo "url=$latest_url"
+            echo "version=$latest_version"
+            echo "stage=$latest_stage"
+            echo "previous=${current_version:-unknown}"
+            echo "notes=$notes_url"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "Stages followed: \`$RELEASE_STAGES\`"
+            echo
+            echo "- Current: \`${current_version:-unknown}\`"
+            echo "- Newest listed: \`$latest_version\` ($latest_stage)"
+            echo "- Release notes: $notes_url"
+            echo "- Update: \`$update\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: check
+    if: needs.check.outputs.update == 'true'
+    uses: ./.github/workflows/publish-image.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      installer_url: ${{ needs.check.outputs.url }}
+
+  record:
+    # Runs only after a successful publish, so a failed build is retried on the
+    # next scheduled check instead of being recorded as current.
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Commit installer URL
+        env:
+          INSTALLER_URL: ${{ needs.check.outputs.url }}
+          VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          printf '%s\n' "$INSTALLER_URL" > installer-url.txt
+          if git diff --quiet -- installer-url.txt; then
+            echo "installer-url.txt already points to $VERSION"
+            exit 0
+          fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add installer-url.txt
+          git commit --message "Update UniFi OS Server to $VERSION"
+          # Pushes made with GITHUB_TOKEN do not trigger other workflows, so
+          # this does not start a second publish run.
+          git push origin HEAD:main
+
+  notify:
+    # Opens an issue assigned to the repository owner, which GitHub delivers
+    # as a notification (and email, under default notification settings).
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+
+    steps:
+      - name: Open update issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ needs.publish.outputs.version }}
+          STAGE: ${{ needs.check.outputs.stage }}
+          PREVIOUS: ${{ needs.check.outputs.previous }}
+          NOTES_URL: ${{ needs.check.outputs.notes }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          image="ghcr.io/${GH_REPO,,}"
+          if [[ "$NOTES_URL" == - ]]; then
+            NOTES_URL="https://community.ui.com/releases"
+          fi
+
+          cat > issue.md <<EOF
+          A new UniFi OS Server release was detected and published.
+
+          - Version: \`$VERSION\` ($STAGE)
+          - Previous: \`$PREVIOUS\`
+          - Images: \`$image:$VERSION\` and \`$image:latest\`
+          - Release notes: $NOTES_URL
+          - Workflow run: $RUN_URL
+
+          Before updating your deployment:
+
+          1. Read the release notes for breaking changes.
+          2. Stop the stack and back up the complete \`./data\` directory.
+          3. Pull the new image and start the stack again.
+
+          Deployments that follow \`latest\` receive this version on their next pull. Close this issue once your system is updated.
+          EOF
+
+          title="UniFi OS Server $VERSION published"
+          if ! gh issue create --title "$title" --body-file issue.md --assignee "$OWNER"; then
+            echo "::warning::Could not assign the issue to $OWNER; creating it unassigned"
+            gh issue create --title "$title" --body-file issue.md
+          fi

@@ -19,8 +19,9 @@ This repository is unofficial and is not affiliated with or supported by Ubiquit
 
 ## Important files
 
-- `installer-url.txt` — contains exactly one official x86-64 installer URL. Changing this file on `main` triggers publication.
-- `.github/workflows/publish-image.yml` — downloads, extracts, validates, wraps, and publishes the image.
+- `installer-url.txt` — contains exactly one official x86-64 installer URL. A push that changes this file on `main` triggers publication. The release check's own commit does not, because pushes made with `GITHUB_TOKEN` do not start workflows.
+- `.github/workflows/publish-image.yml` — downloads, extracts, validates, wraps, and publishes the image. It runs on push, from `workflow_dispatch`, or as a reusable workflow (`workflow_call`).
+- `.github/workflows/check-for-release.yml` — daily release check. It queries Ubiquiti's community release GraphQL API (`community.svc.ui.com`). When the newest x86-64 installer in `RELEASE_STAGES` (GA by default) is newer than `installer-url.txt`, it calls the publish workflow. After a successful publish, it commits the URL and opens an issue assigned to the repository owner as the update alert. RCs are normally adopted only by manually editing `installer-url.txt`, as was done for 6.0.21.
 - `Dockerfile` — creates the Docker-compatible image using the image loaded from the installer as its base.
 - `docker-entrypoint.sh` — supplies runtime behavior normally handled by Ubiquiti's Podman installer.
 - `docker-compose.yml` — generic example intended for the repository and end users.
@@ -51,6 +52,12 @@ The workflow intentionally:
 7. Pushes both the release version and `latest` tags.
 
 Keep the version tag tied to the value returned by the installer rather than manually parsing the filename.
+
+## Release detection
+
+`fw-update.ui.com/api/firmware?filter=eq~~product~~unifi-os-server` lists only GA releases. The community release feed also lists RCs: `releases` items titled exactly `UniFi OS Server` carry `version`, `stage` (`GA`, `RC`), and `links[].url`. The feed's search is fuzzy, newest first, and capped at 100 results. The check combines a search filtered by the `unifi-network` tag (Ubiquiti's current tag for these posts) with an unfiltered one. GraphQL introspection is disabled.
+
+Treat the API response as untrusted. Only URLs that match the strict official x86-64 pattern and versions in `X.Y.Z` form reach later steps, and the publish workflow re-validates the URL and verifies the SHA-256. The filename version is parsed only to prevent downgrades; published tags still come from `--version`. If no matching installer is found, the check fails loudly instead of passing silently.
 
 ## Why the compatibility layer exists
 
